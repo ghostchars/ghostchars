@@ -34,6 +34,19 @@ pbpaste | npx -y ghostchars clean         # clean the clipboard
 `cli/README.md` documents every command, the three bars, `ghostchars.json`
 and the agent integrations.
 
+## MCP server
+
+The CLI includes a local MCP server, so an agent can inspect and clean text:
+
+```json
+{"mcpServers":{"ghostchars":{"type":"stdio","command":"npx","args":["-y","ghostchars","mcp"]}}}
+```
+
+[![Ghostchars MCP server](https://glama.ai/mcp/servers/ghostchars/ghostchars/badges/score.svg)](https://glama.ai/mcp/servers/ghostchars/ghostchars)
+
+You can browse the tools and see the quality score in the
+[Ghostchars listing on Glama](https://glama.ai/mcp/servers/ghostchars/ghostchars).
+
 ## How the two engines stay identical
 
 The Python engine is the specification. `tools/gen_golden.py` runs it over
@@ -66,6 +79,6 @@ Bugs and questions about the engine or the CLI go to
 
 ## Licence
 
-MIT, with the Unicode licence covering the generated character tables. See
-`LICENSE`. The npm package carries its own copy with the notices for what it
+MIT, see `LICENSE`. The Unicode licence covers the generated character tables,
+see `THIRD_PARTY_NOTICES.md`. The npm package carries its own copy with the notices for what it
 bundles.
