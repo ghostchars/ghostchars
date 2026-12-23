@@ -46,12 +46,12 @@ jobs:
 | `paths` | empty | Files or directories to scan, one per line. When empty, a pull request scans the files it changed and any other run scans the whole repository. |
 | `fail-on` | `hidden` | What fails the job: `payload`, `hidden`, `any` or `never`. See the next section. |
 | `sarif` | `true` | Upload the findings to code scanning. Needs `security-events: write`. |
-| `version` | `1.3.0` | The `ghostchars` npm version to run. Hidden-message decoding needs 1.1.0 or later; see the next section. |
+| `version` | `1.3.1` | The `ghostchars` npm version to run. Hidden-message decoding needs 1.1.0 or later; see the next section. |
 
 ## Release requirement
 
 Decoding hidden messages, and with it the `payload` threshold, needs
-`ghostchars` 1.1.0 or later. The `version` input defaults to 1.3.0.
+`ghostchars` 1.1.0 or later. The `version` input defaults to 1.3.1.
 Earlier releases, 1.0.2 included, lack the decoder, so only set `version` to one
 of them on purpose. With a CLI that cannot decode, the job still runs: `check`
 reports characters, `hidden` fails on bidi controls and tag characters only, and

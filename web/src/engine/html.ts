@@ -214,12 +214,19 @@ export function pythonStrip(text: string): string {
  * a `line:col` in a document report indexes this, not the XML source.
  */
 export function findXmlText(xml: string, nodePattern: RegExp): string {
-  let out = ''
-  for (const match of xml.matchAll(nodePattern)) {
-    out += htmlUnescape(match[2] ?? '')
-  }
-  return out
+  return xmlTextNodes(xml, nodePattern).join('')
 }
+
+/** The same text, node by node: what {@link cleanXmlTextNodes} hands to the cleaner, one at a time. */
+export function xmlTextNodes(xml: string, nodePattern: RegExp): string[] {
+  return Array.from(xml.matchAll(nodePattern), (match) => htmlUnescape(match[2] ?? ''))
+}
+
+/**
+ * Handed to the hidden-text detector in place of a styles part that is in the
+ * package and cannot be read: any style may then shade its text.
+ */
+export const UNREAD_STYLES = '<unread/>'
 
 /**
  * Clean every text node in an XML part: the port of
@@ -343,12 +350,15 @@ export function inspectHtml(source: string): HtmlReport {
  * in, so a `line:col` from the document report indexes THIS, not the source.
  */
 export function htmlText(source: string): string {
-  const parts = source.split(HTML_SPLIT_RE)
-  let out = ''
-  for (let i = 0; i < parts.length; i += 2) {
-    out += htmlUnescape(parts[i] ?? '')
-  }
-  return out
+  return htmlTextNodes(source).join('')
+}
+
+/** The same text, node by node: what {@link cleanHtml} hands to the cleaner, one at a time. */
+export function htmlTextNodes(source: string): string[] {
+  return source
+    .split(HTML_SPLIT_RE)
+    .filter((_, i) => i % 2 === 0)
+    .map((part) => htmlUnescape(part))
 }
 
 /**

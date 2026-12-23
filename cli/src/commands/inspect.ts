@@ -203,7 +203,9 @@ function hiddenOutcome(
   // run that could not be completed as asked.
   if (!scan.checked) return { code: settings.hiddenRule === 'off' ? EXIT_OK : EXIT_USAGE, json }
   const counted = scan.records.some((record) => countsAgainst(record, settings.hiddenRule))
-  return { code: counted ? EXIT_FINDINGS : EXIT_OK, json }
+  if (counted) return { code: EXIT_FINDINGS, json }
+  // Nor is one whose styles could not be read: they may be what hides the words.
+  return { code: scan.stylesUnread === true && settings.hiddenRule !== 'off' ? EXIT_USAGE : EXIT_OK, json }
 }
 
 // ---------------------------------------------------------------------------

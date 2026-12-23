@@ -35,7 +35,7 @@ inputs:
   version:
     description: The ghostchars npm version to run.
     required: false
-    default: '1.3.0'
+    default: '1.3.1'
 
 outputs:
   failed:

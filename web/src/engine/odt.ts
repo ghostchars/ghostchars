@@ -8,7 +8,7 @@ import {
   type CleanedDocument,
   type DocumentExtras,
 } from './docx'
-import { blankTags, cleanXmlTextNodes, findXmlText, tagText } from './html'
+import { blankTags, cleanXmlTextNodes, xmlTextNodes, tagText } from './html'
 import {
   DEFAULT_EXTERNAL_ATTR,
   DOS_EPOCH,
@@ -82,6 +82,8 @@ export interface OdtReport {
 
 export interface OdtInspection {
   readonly text: string
+  /** The same text, node by node: the clean judges each one alone. */
+  readonly nodes: readonly string[]
   readonly findings: readonly Finding[]
   /** Parts that could not be read, with why: the document is not checked, never clean. */
   readonly unreadableParts: readonly UnreadablePart[]
@@ -131,7 +133,8 @@ export function inspectOdtEntries(entries: readonly ZipEntry[]): OdtInspection {
   const content = partText(entries, layout.content, unreadableParts)
   const meta = layout.meta === null ? '' : partText(entries, layout.meta, unreadableParts)
   const textParts = [layout.content]
-  const text = findXmlText(content, ODT_NODE_RE)
+  const nodes = xmlTextNodes(content, ODT_NODE_RE)
+  const text = nodes.join('')
 
   const metadata: OdtMetadataEntry[] = []
   for (const field of ODT_META_FIELDS) {
@@ -141,6 +144,7 @@ export function inspectOdtEntries(entries: readonly ZipEntry[]): OdtInspection {
 
   return {
     text,
+    nodes,
     findings: find(text),
     unreadableParts,
     textParts,

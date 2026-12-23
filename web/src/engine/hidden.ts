@@ -18,7 +18,7 @@
 import { toCodePoints } from './classify'
 import { clean } from './clean'
 import { CONFUSABLES } from './confusables'
-import { htmlUnescape, pythonStrip } from './html'
+import { htmlUnescape, pythonStrip, UNREAD_STYLES } from './html'
 
 export const HIDDEN_FORMATS = ['html', 'markdown', 'docx', 'odt'] as const
 export type HiddenFormat = (typeof HIDDEN_FORMATS)[number]
@@ -832,6 +832,17 @@ function colourHidden(colour: Colour | null, background: Background | null): [st
   return null
 }
 
+/**
+ * Whether text in `colour` could be lost on a background that is not known:
+ * it matches the white page, or one of the colours that may lie behind it.
+ * Such text is listed (`unknown-colour`) and never removed.
+ */
+function mayBeLost(colour: Colour, near: Iterable<Background | null>): boolean {
+  if (colourHidden(colour, null) !== null) return true
+  for (const one of near) if (one !== null && one !== UNKNOWN && colourHidden(colour, one) !== null) return true
+  return false
+}
+
 // --------------------------------------------------------------------- CSS --
 
 const CSS_ESCAPE = /\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|(.))/gsu
@@ -1376,14 +1387,14 @@ const TABLE_CONTEXT = new Set(['table', 'tbody', 'thead', 'tfoot', 'tr'])
 const TABLE_VOCABULARY = new Set([...TABLE_PARTS, 'table', 'style', 'script', 'template', 'input', 'form'])
 const TABLE_MODES = ['td', 'th', 'caption', 'tr', 'tbody', 'thead', 'tfoot', 'table', 'colgroup', 'template']
 
-type HtmlToken =
+export type HtmlToken =
   | { kind: 'text'; start: number; end: number }
   | { kind: 'comment'; start: number; end: number; bodyStart: number; bodyEnd: number }
   | { kind: 'start'; start: number; end: number; name: string; attrs: Map<string, string>; rawEnd: number | null }
   | { kind: 'end'; start: number; end: number; name: string }
 
 /** `html_tokens`. */
-function htmlTokens(s: CPs, mask: readonly (readonly [number, number])[] = []): HtmlToken[] {
+export function htmlTokens(s: CPs, mask: readonly (readonly [number, number])[] = []): HtmlToken[] {
   const lower = asciiLowerCps(s)
   const n = s.length
   let i = 0
@@ -2574,7 +2585,8 @@ function shading(attrs: ReadonlyMap<string, string>): Background | null {
   }
   if (val !== 'clear') return UNKNOWN
   const c = parseColour(attrs.get('w:fill') ?? 'auto')
-  if (c === null) return null
+  // A theme fill with no colour written beside it still paints: the theme's part is not read here.
+  if (c === null) return (attrs.get('w:themeFill') ?? 'none') === 'none' ? null : UNKNOWN
   return typeof c !== 'string' ? c : UNKNOWN
 }
 
@@ -2605,12 +2617,23 @@ interface DocxRun {
   web: boolean
   colour: readonly [number, number, number, number] | null
   colourName: string | null
+  /** The colour is the theme's white, and what Word wrote beside it says otherwise: which one shows is not known. */
+  mapped: boolean
+  /** The outlines, shadows and fills it names itself: true may draw the letters, false says it does not. */
+  effects: Effects
+  /** `w:rStyle`. */
+  style: string | null
+  /** `w:vanish` as the run itself says it; null when it does not. */
+  shown: boolean
+  /** The run names a colour of its own, "automatic" included: no style's is used. */
+  coloured: boolean
   sz: number | null
   szCs: number | null
   w: number | null
   complex: boolean
   highlight: Colour | null
-  shd: Background | null
+  /** Undefined: it says nothing, and a style may. Null: it says none, and no style does. */
+  shd: Background | null | undefined
   plain: boolean
   inDel: boolean
   shape: boolean
@@ -2619,7 +2642,71 @@ interface DocxRun {
 
 interface DocxRec extends Rec {
   pieces?: string[]
+  /** Hidden by a style, not by the run: listed, and left to its author. */
+  styled?: boolean
 }
+
+/** A style's chain of parents is followed this far. */
+const STYLE_DEPTH = 32
+const HEADER_OR_FOOTER = /^word\/(?:header|footer)[0-9]*\.xml$/
+/** Effects that draw the letters another way than `w:color` says. */
+const TEXT_EFFECTS = new Set(['w:outline', 'w:shadow', 'w:emboss', 'w:imprint'])
+const W14_EFFECTS = new Set(['w14:textOutline', 'w14:textFill', 'w14:glow', 'w14:shadow', 'w14:reflection', 'w14:props3d'])
+/** The two that can say themselves that they paint nothing (`w14:noFill`). */
+const FILLED_EFFECTS = new Set(['w14:textOutline', 'w14:textFill'])
+/** Stands for effects that cannot be worked out: a styles part or a chain of parents that cannot be read. Nothing turns it off. */
+const UNREAD_EFFECT = '?'
+
+/** Effects by name: true may draw the letters, false says that it does not. One that is not here says nothing. */
+type Effects = Map<string, boolean>
+
+const effectOff = (attrs: ReadonlyMap<string, string>): boolean => ['0', 'false', 'off'].includes(asciiLower(attrs.get('w:val') ?? ''))
+
+/** An effect as one element says it. Said twice in the same place, the one that paints counts. */
+function sayEffect(effects: Effects, tag: string, on: boolean): void {
+  if (on) effects.set(tag, true)
+  else if (!effects.has(tag)) effects.set(tag, false)
+}
+
+/** An effect in one of the alternatives of `mc:AlternateContent`, and what was known of it before. */
+interface Wrapped {
+  readonly tag: string
+  readonly was: boolean | undefined
+}
+
+/** Which of the alternatives a program takes is not known: what one of them paints may show. */
+function wrapEffect(effects: Effects, tag: string): Wrapped {
+  const was = effects.get(tag)
+  effects.set(tag, true)
+  return { tag, was }
+}
+
+/** That effect says it paints nothing: it shows nothing, and says nothing about the other alternative. */
+function unwrapEffect(effects: Effects, { tag, was }: Wrapped): void {
+  if (was === undefined) effects.delete(tag)
+  else effects.set(tag, was)
+}
+
+/** How many open `mc:` elements are looked through for the `w:rPr` an effect belongs to. */
+const MC_DEPTH = 8
+
+/** Where in `stack` the `w:rPr` of an effect wrapped in `mc:AlternateContent` is; -1 when there is none, -2 when it is too deep to tell. */
+function wrappedProperties(stack: readonly string[]): number {
+  let at = stack.length - 1
+  for (let depth = 0; at >= 0 && stack[at]?.startsWith('mc:') === true; depth += 1) {
+    if (depth === MC_DEPTH) return -2
+    at -= 1
+  }
+  return stack[at] === 'w:rPr' ? at : -1
+}
+const EMU_PER_PX = 9525
+/** How many paragraphs, cells or boxes out, from the innermost, a colour is looked for. */
+const NEAR = 8
+/** Thinner than this (5 pt, in EMU) a drawing covers no words. */
+const THIN_EMU = 63_500
+/** In a header, a drawing this wide or high (14 cm) or this large (about 4 cm square) reaches the page's own text; a logo does not. */
+const REACH_EMU = 5_000_000
+const REACH_AREA = 2e12
 
 const VML_HIDDEN = /visibility[ \t]*:[ \t]*hidden/
 const MC_CHOICE = /<mc:Choice[ \t\n\r>][\s\S]*?<\/mc:Choice>/
@@ -2630,14 +2717,384 @@ function unescapedJoin(pattern: RegExp, text: string): string {
   return htmlUnescape([...text.matchAll(pattern)].map((m) => m[1] ?? '').join(''))
 }
 
-function findHiddenDocxPart(name: string, xml: CPs, page: Colour | null): Rec[] {
+/** What the styles put behind text. */
+interface StyleGrounds {
+  /**
+   * Behind the characters: a run style's, or a paragraph style's own run
+   * shading. Undefined: no style says; null: a style says none.
+   */
+  readonly run: (id: string | null, kind: 'character' | 'paragraph') => Background | null | undefined
+  /** Behind the whole paragraph. */
+  readonly para: (id: string | null) => Background | null | undefined
+  /** The default table style may paint. */
+  readonly table: boolean
+  /** How the styles draw a run that says nothing itself. */
+  readonly look: (run: string | null, para: string | null) => DocxLook
+  /** Whether a table style (null: the default one) hides text, or draws it white on nothing of its own. */
+  readonly hides: (id: string | null) => TableHiding
+  /** Whether outlines, shadows or fills of the styles may still draw a run, given what it says itself; `tables`: the styles of the tables around it. */
+  readonly drawn: (own: Effects, run: string | null, para: string | null, tables: readonly (string | null)[]) => boolean
+}
+
+type TableHiding = 'vanish' | 'white' | null
+
+interface DocxLook {
+  readonly vanish: boolean
+  readonly colour: ThemedColour | null
+  /** The colour is the run style's: nothing in a table comes before it. */
+  readonly own: boolean
+  readonly sz: number | null
+  readonly szCs: number | null
+}
+
+const PLAIN_LOOK: DocxLook = { vanish: false, colour: null, own: false, sz: null, szCs: null }
+const NO_GROUNDS: StyleGrounds = { run: () => undefined, para: () => undefined, table: false, look: () => PLAIN_LOOK, hides: () => null, drawn: () => false }
+const UNREAD_GROUNDS: StyleGrounds = { ...NO_GROUNDS, run: () => UNKNOWN, para: () => UNKNOWN, table: true, drawn: () => true }
+
+/** A colour as `w:color` gives it; `mapped`: what the theme makes of it is not known. */
+interface ThemedColour {
+  readonly colour: readonly [number, number, number, number]
+  readonly name: string
+  readonly mapped: boolean
+}
+
+/** `w:color`; null for "automatic" and for what cannot be read. */
+function themedColour(attrs: ReadonlyMap<string, string>, mapping: 'light' | 'other' | null): ThemedColour | null {
+  const theme = attrs.get('w:themeColor') ?? ''
+  const written = parseColour(attrs.get('w:val') ?? 'auto')
+  const plain = written !== null && typeof written !== 'string' ? written : null
+  if (theme !== 'background1' && theme !== 'light1') {
+    return plain === null ? null : { colour: plain, name: attrs.get('w:val') ?? '', mapped: false }
+  }
+  // Word's own sum: the white scaled by the shade. A tint of white is white.
+  const shade = /^[0-9A-Fa-f]{2}$/.exec(attrs.get('w:themeShade') ?? '')
+  const v = shade === null ? 255 : parseInt(shade[0], 16)
+  const colour = [v, v, v, 1] as const
+  const mapped = mapping === 'other' || (mapping !== null && plain !== null && contrast(plain, colour) >= MIN_CONTRAST)
+  return { colour, name: `themeColor ${theme}`, mapped }
+}
+
+/** A size in half-points; null when it is none, or longer than any size is. */
+function halfPoints(value: string): number | null {
+  // Leading zeros go first; a size of more than nine digits is no tiny font.
+  const digits = value.replace(/^0+/, '') || '0'
+  return /^[0-9]+$/.test(value) && digits.length <= 9 ? Number(digits) : null
+}
+
+interface DocxStyle {
+  /** Absent: the style says nothing, and its parent decides. */
+  run?: Background | null
+  para?: Background | null
+  colour?: ThemedColour | null
+  vanish?: boolean
+  sz?: number | null
+  szCs?: number | null
+  /** Anywhere in it, a table style's conditional parts included. */
+  vanishes?: boolean
+  whitens?: boolean
+  parent?: string
+  paints?: boolean
+  /** Outlines, shadows and fills, a table style's conditional parts included. */
+  effects?: Effects
+  /** The parent of another style with the same id. */
+  twinParent?: string
+}
+
+/** `style_grounds`: `word/styles.xml`, its defaults and parents resolved, the nearest one winning. */
+function styleGrounds(source: string | undefined, mapping: 'light' | 'other' | null): StyleGrounds {
+  if (source === undefined) return NO_GROUNDS
+  if (source === UNREAD_STYLES) return UNREAD_GROUNDS
+  const styles = new Map<string, DocxStyle>()
+  const defaults: DocxStyle = {}
+  let current: DocxStyle | null = null
+  let paragraph: string | null = null
+  let character: string | null = null
+  let table: string | null = null
+  const stack: string[] = []
+  /** Open elements that hold what was there before a tracked change, and open conditional parts of a table style. */
+  let before = 0
+  let conditional = 0
+  /** What the style said of an outline or fill before the one that is open. */
+  let filled: boolean | undefined
+  let wrapped: Wrapped | null = null
+  for (const tok of xmlTokens(toCodePoints(source))) {
+    if (tok.kind === 'text') continue
+    if (tok.kind === 'end') {
+      const closed = stack.pop()
+      if (closed?.endsWith('PrChange') === true) before -= 1
+      if (closed === 'w:tblStylePr') conditional -= 1
+      if (tok.name === 'w:style' || tok.name === 'w:docDefaults') current = null
+      continue
+    }
+    const { name, attrs } = tok
+    if (name === 'w:docDefaults') current = defaults
+    else if (name === 'w:style') {
+      const id = attrs.get('w:styleId') ?? ''
+      // Of two styles with one id, which one a program takes is not known: what either draws may show.
+      const twin: DocxStyle | undefined = styles.get(id)
+      const twinParent = twin?.twinParent ?? twin?.parent
+      current = twin === undefined ? {} : { effects: new Map([...(twin.effects ?? [])].filter(([, on]) => on)), ...(twinParent === undefined ? {} : { twinParent }) }
+      styles.set(id, current)
+      if (['1', 'true', 'on'].includes(asciiLower(attrs.get('w:default') ?? ''))) {
+        if (attrs.get('w:type') === 'table') table = id
+        else if (attrs.get('w:type') === 'character') character = id
+        else if ((attrs.get('w:type') ?? 'paragraph') === 'paragraph') paragraph = id
+      }
+    } else if (current !== null && before === 0) {
+      const parent = stack[stack.length - 1]
+      const effect = W14_EFFECTS.has(name) || TEXT_EFFECTS.has(name)
+      if (effect && parent === 'w:rPr' && stack[stack.length - 2] === 'w:pPr') {
+        // The paragraph mark's own, to Word; LibreOffice draws the words with it.
+        // So what it paints may show, and what it turns off settles nothing.
+        if (!effectOff(attrs)) {
+          current.effects ??= new Map()
+          wrapped = wrapEffect(current.effects, name)
+        }
+      } else if (effect && parent === 'w:rPr') {
+        current.effects ??= new Map()
+        filled = current.effects.get(name)
+        sayEffect(current.effects, name, W14_EFFECTS.has(name) || !effectOff(attrs))
+      } else if (effect && parent?.startsWith('mc:') === true && wrappedProperties(stack) !== -1 && !effectOff(attrs)) {
+        current.effects ??= new Map()
+        wrapped = wrapEffect(current.effects, name)
+      } else if (name === 'w14:noFill' && parent !== undefined && FILLED_EFFECTS.has(parent) && current.effects !== undefined) {
+        if (stack[stack.length - 2] === 'w:rPr' && stack[stack.length - 3] !== 'w:pPr') {
+          if (filled !== true) current.effects.set(parent, false)
+        } else if (stack[stack.length - 2] === 'w:rPr') {
+          if (wrapped?.tag === parent) unwrapEffect(current.effects, wrapped)
+        } else if (wrapped?.tag === parent && stack[stack.length - 2]?.startsWith('mc:') === true) unwrapEffect(current.effects, wrapped)
+      }
+      if (name === 'w:basedOn') current.parent = attrs.get('w:val') ?? ''
+      else if (name === 'w:shd') {
+        const ground = shading(attrs)
+        if (ground !== null) current.paints = true
+        if (parent === 'w:rPr') current.run ??= ground
+        else if (parent === 'w:pPr') current.para ??= ground
+      } else if (name === 'w:highlight' && parent === 'w:rPr' && (attrs.get('w:val') ?? 'none') !== 'none') {
+        // Word versions differ on a highlight in a style: it may show.
+        current.run = UNKNOWN
+        current.paints = true
+      } else if (parent === 'w:rPr') {
+        // A table style's conditional parts (its first row) do not speak for the whole table.
+        const whole = conditional === 0
+        if (name === 'w:color') {
+          const found = themedColour(attrs, mapping)
+          if (whole) current.colour ??= found
+          if (found !== null && colourHidden(found.colour, null) !== null) current.whitens = true
+        } else if (name === 'w:vanish') {
+          if (whole) current.vanish ??= ooxmlOn(attrs)
+          if (ooxmlOn(attrs)) current.vanishes = true
+        } else if (name === 'w:sz' && whole) current.sz ??= halfPoints(attrs.get('w:val') ?? '')
+        else if (name === 'w:szCs' && whole) current.szCs ??= halfPoints(attrs.get('w:val') ?? '')
+      }
+    }
+    if (tok.kind === 'start') {
+      stack.push(name)
+      if (name.endsWith('PrChange')) before += 1
+      if (name === 'w:tblStylePr') conditional += 1
+    } else if (name === 'w:style' || name === 'w:docDefaults') current = null
+  }
+  const memo = new Map<string, DocxStyle>()
+  /** A style with what its parents say where it says nothing; a "none" of its own stands. */
+  const resolved = (id: string | null): DocxStyle => {
+    if (id === null) return {}
+    const known = memo.get(id)
+    if (known !== undefined) return known
+    let found: DocxStyle = {}
+    let at: string | undefined = id
+    for (let depth = 0; at !== undefined && depth < STYLE_DEPTH; depth += 1) {
+      const style: DocxStyle | undefined = styles.get(at)
+      found = { ...style, ...found }
+      at = style?.parent
+    }
+    memo.set(id, found)
+    return found
+  }
+  /** A chain of parents too long to follow: what is behind is not known. */
+  const deep = (id: string | null): boolean => {
+    let at = id ?? undefined
+    for (let depth = 0; at !== undefined && depth <= STYLE_DEPTH; depth += 1) at = styles.get(at)?.parent
+    return at !== undefined
+  }
+  const ground = (id: string | null, field: 'run' | 'para', base: Background | null | undefined): Background | null | undefined => {
+    const found = resolved(id)[field]
+    return found !== undefined ? found : deep(id) ? UNKNOWN : base
+  }
+  const paragraphOf = (id: string | null): string | null => (id !== null && styles.has(id) ? id : paragraph)
+  const effectsMemo = new Map<string, Effects>()
+  /** A style's effects with its parents', the nearest word on each winning; `every`: all that any of them draws, as in a table's style, whose parts may each reach the cell. */
+  const effectsOf = (id: string | null, every = false): Effects => {
+    if (id === null) return new Map()
+    const key = `${every ? 't' : 's'}${id}`
+    const known = effectsMemo.get(key)
+    if (known !== undefined) return known
+    const found: Effects = new Map<string, boolean>(deep(id) ? [[UNREAD_EFFECT, true]] : [])
+    let at: string | undefined = id
+    for (let depth = 0; at !== undefined && depth < STYLE_DEPTH; depth += 1) {
+      const style: DocxStyle | undefined = styles.get(at)
+      for (const [tag, on] of style?.effects ?? []) if (every ? on : !found.has(tag)) found.set(tag, on)
+      if (style?.twinParent !== undefined && style.twinParent !== style.parent) found.set(UNREAD_EFFECT, true)
+      at = style?.parent
+    }
+    effectsMemo.set(key, found)
+    return found
+  }
+  let paints = false
+  let at = table ?? undefined
+  for (let depth = 0; at !== undefined && !paints && depth < STYLE_DEPTH; depth += 1) {
+    paints = styles.get(at)?.paints === true
+    at = styles.get(at)?.parent
+  }
+  return {
+    run: (id, kind) => (kind === 'character' ? ground(id, 'run', undefined) : ground(paragraphOf(id), 'run', defaults.run)),
+    para: (id) => ground(paragraphOf(id), 'para', defaults.para),
+    look: (runId, paraId) => {
+      const run = resolved(runId)
+      const para = resolved(paragraphOf(paraId))
+      const all: DocxStyle = { ...defaults, ...para, ...run }
+      return {
+        // A toggle: hidden in the run's style and in the paragraph's cancel out.
+        vanish: (run.vanish === true) !== (para.vanish === true) || defaults.vanish === true,
+        colour: all.colour ?? null,
+        own: run.colour !== undefined,
+        sz: all.sz ?? null,
+        szCs: all.szCs ?? null,
+      }
+    },
+    hides: (id) => {
+      let at = id ?? table ?? undefined
+      let vanishes = false
+      let whitens = false
+      let own = false
+      for (let depth = 0; at !== undefined && depth < STYLE_DEPTH; depth += 1) {
+        const style = styles.get(at)
+        vanishes ||= style?.vanishes === true
+        whitens ||= style?.whitens === true
+        own ||= style?.paints === true
+        at = style?.parent
+      }
+      // White words in a style that paints are its heading row, drawn to be read.
+      // Nothing it paints makes hidden words seen.
+      return vanishes ? 'vanish' : whitens && !own ? 'white' : null
+    },
+    drawn: (own, runId, paraId, tables) => {
+      // The default character style may add to a run without one, and settles nothing.
+      const run = runId !== null && styles.has(runId) ? effectsOf(runId) : effectsOf(character, true)
+      const para = effectsOf(paragraphOf(paraId))
+      const base = defaults.effects ?? new Map<string, boolean>()
+      const around = tables.map((id) => effectsOf(id ?? table, true))
+      const levels = [run, para, base, ...around]
+      for (const tag of new Set(levels.flatMap((level) => [...level.keys()]))) {
+        if (own.get(tag) === false && tag !== UNREAD_EFFECT) continue
+        // An outline, a shadow and a relief are toggles: "off" in a style leaves
+        // what another level turns on, so only the run's own word settles them.
+        // The newer effects are not: the nearest word on each counts. A table's
+        // style is overruled by the run's style only; Word's rule for a
+        // paragraph style in a table is not certain.
+        const on = W14_EFFECTS.has(tag)
+          ? (run.get(tag) ?? (around.some((one) => one.get(tag) === true) || (para.get(tag) ?? base.get(tag) === true)))
+          : levels.some((level) => level.get(tag) === true)
+        if (on) return true
+      }
+      return false
+    },
+    table: paints,
+  }
+}
+
+const DRAWING = /behindDoc|wp:anchor|position[ \t]*:|z-index/
+const VML_SHAPES = new Set(['v:shape', 'v:rect', 'v:roundrect', 'v:oval', 'v:group', 'v:image', 'v:line', 'v:polyline', 'v:arc', 'v:curve'])
+const VML_BEHIND = /z-index[ \t]*:[ \t]*-[0-9]/
+const VML_ABSOLUTE = /position[ \t]*:[ \t]*absolute/
+
+/**
+ * `drawings`: what a part's drawings may lie behind. `own`: its own text, by a
+ * drawing placed behind it. `reach`: the page's text, by a drawing in a header
+ * or footer, which Word paints under the body wherever it is placed. What a
+ * drawing paints is not read; a text watermark covers nothing.
+ */
+function drawings(source: string): { readonly own: boolean; readonly reach: boolean } {
+  let own = false
+  let reach = false
+  if (!DRAWING.test(source)) return { own, reach }
+  const add = (behind: boolean, w: number, h: number): void => {
+    if (w < THIN_EMU || h < THIN_EMU) return
+    own ||= behind
+    reach ||= w >= REACH_EMU || h >= REACH_EMU || w * h >= REACH_AREA
+  }
+  let anchor: { behind: boolean; w: number; h: number } | null = null
+  const shapes: { on: boolean; behind: boolean; w: number; h: number }[] = []
+  for (const tok of xmlTokens(toCodePoints(source))) {
+    if (tok.kind === 'text') continue
+    const { kind, name, attrs } = tok
+    if (name === 'wp:anchor') {
+      if (anchor !== null) add(anchor.behind, anchor.w, anchor.h)
+      anchor = kind === 'end' ? null : { behind: ['1', 'true'].includes(asciiLower(attrs.get('behindDoc') ?? '')), w: Infinity, h: Infinity }
+    } else if (anchor !== null && kind !== 'end' && name === 'wp:extent') {
+      const side = (key: string): number => (/^[0-9]{1,12}$/.test(attrs.get(key) ?? '') ? Number(attrs.get(key)) : Infinity)
+      anchor.w = side('cx')
+      anchor.h = side('cy')
+    } else if (anchor !== null && name.startsWith('wp14:sizeRel')) {
+      // Sized by the page, whatever the extent says.
+      anchor.w = Infinity
+      anchor.h = Infinity
+    } else if (VML_SHAPES.has(name)) {
+      if (kind === 'end') {
+        const shape = shapes.pop()
+        if (shape?.on === true) add(shape.behind, shape.w, shape.h)
+        continue
+      }
+      const style = asciiLower(attrs.get('style') ?? '')
+      const behind = VML_BEHIND.test(style)
+      const css = parseStyle(style)
+      const side = (key: string): number => {
+        const px = lengthPx(css.get(key) ?? '')
+        return px === null ? Infinity : px * EMU_PER_PX
+      }
+      const shape = { on: behind || VML_ABSOLUTE.test(style), behind, w: side('width'), h: side('height') }
+      if (kind === 'start') shapes.push(shape)
+      else if (shape.on) add(behind, shape.w, shape.h)
+    } else if (name === 'v:textpath') {
+      const shape = shapes[shapes.length - 1]
+      if (shape !== undefined) shape.on = false
+    }
+  }
+  if (anchor !== null) add(anchor.behind, anchor.w, anchor.h)
+  return { own, reach }
+}
+
+/** The page: what is behind text when nothing else is, and the colour declared for it, which may not show. */
+interface Page {
+  readonly ground: Background | null
+  readonly declared: Colour | null
+}
+
+/**
+ * A colour is judged against the nearest background SET IN THIS PART, and
+ * against the page only when nothing else can be behind the text. Inside a
+ * text box, over a drawing placed behind the text, in a table or a cell that
+ * paints, or under a style that shades, white words are usually there to be
+ * read: `unknown-colour`, never `invisible-colour`, so they are never removed.
+ * They are listed when they match ANY colour that may be behind them.
+ *
+ * `mapping`: whether the settings leave the theme's `background1` its light
+ * colour; null when no settings were handed over.
+ */
+function findHiddenDocxPart(name: string, xml: CPs, page: Page, grounds: StyleGrounds, mapping: 'light' | 'other' | null): Rec[] {
   const records: DocxRec[] = []
   const paraStarts: number[] = []
   const stack: string[] = []
-  let para: { bg: Background | null } | null = null
-  const cells: (Background | null)[] = []
-  const tables: boolean[] = []
+  const paras: { bg: Background | null | undefined; style: string | null; cut: boolean }[] = [] // open paragraphs: a text box holds its own
+  /** Open cells: each one's own colour, and whether anything further out, in the same text box, may paint. */
+  const cells: { own: Background | null; outside: boolean }[] = []
+  const tables: boolean[] = [] // one per open table: a style or its own shading may paint it
+  const hiding: TableHiding[] = [] // one per open table: its style may hide words
+  const tableStyles: (string | null)[] = [] // one per open table: null is the default style
+  const boxes: number[] = [] // open text boxes: how many tables were open around each
   let run: DocxRun | null = null
+  /** What the run said of an outline or fill before the one that is open. */
+  let filled: boolean | undefined
+  let wrapped: Wrapped | null = null
   let inDel: { start: number; tag: string } | null = null
   let last: DocxRec | null = null
   const hiddenShapes: number[] = [] // stack depths inside which a shape is hidden
@@ -2715,49 +3172,70 @@ function findHiddenDocxPart(name: string, xml: CPs, page: Colour | null): Rec[] 
       }
       if (tag === 'w:p') {
         paraStarts.push(start)
-        para = { bg: null }
+        if (tok.kind === 'start') paras.push({ bg: undefined, style: null, cut: false })
         last = null
+      } else if (tag === 'w:pStyle' && parent === 'w:pPr' && grandparent === 'w:p') {
+        const para = paras[paras.length - 1]
+        if (para !== undefined) para.style = attrs.get('w:val') ?? null
+      } else if (tag === 'w:txbxContent' && tok.kind === 'start') {
+        boxes.push(tables.length)
       } else if (tag === 'w:tbl') {
-        tables.push(false)
+        if (tok.kind === 'start') {
+          tables.push(grounds.table)
+          hiding.push(grounds.hides(null))
+          tableStyles.push(null)
+        }
       } else if (tag === 'w:tblStyle' && tables.length > 0) {
         tables[tables.length - 1] = true
+        hiding[tables.length - 1] = grounds.hides(attrs.get('w:val') ?? null)
+        tableStyles[tables.length - 1] = attrs.get('w:val') ?? null
       } else if (tag === 'w:tc') {
-        cells.push(null)
+        const around = cells[cells.length - 1]
+        const outside =
+          around !== undefined &&
+          cells.length - 1 >= (boxes[boxes.length - 1] ?? 0) &&
+          (around.own !== null || around.outside || tables[cells.length - 1] === true)
+        if (tok.kind === 'start') cells.push({ own: null, outside })
       } else if (tag === 'w:shd') {
-        if (parent === 'w:tcPr' && cells.length > 0) cells[cells.length - 1] = shading(attrs)
-        else if (parent === 'w:pPr' && para !== null) para.bg = shading(attrs)
+        if (grandparent?.endsWith('PrChange') === true) {
+          // What it was before a tracked change.
+        } else if (parent === 'w:tcPr' && cells.length > 0) entryAt(cells, cells.length - 1).own = shading(attrs)
+        else if (parent === 'w:pPr' && paras.length > 0) entryAt(paras, paras.length - 1).bg = shading(attrs)
+        else if ((parent === 'w:tblPr' || parent === 'w:tblPrEx') && tables.length > 0 && shading(attrs) !== null) {
+          tables[tables.length - 1] = true
+        }
         else if (parent === 'w:rPr' && run !== null && grandparent === 'w:r') run.shd = shading(attrs)
       } else if ((tag === 'w:del' || tag === 'w:moveFrom') && inDel === null && tok.kind === 'start') {
         inDel = { start, tag }
       } else if (tag === 'w:r') {
-        run = { start, texts: [], vanish: null, web: false, colour: null, colourName: null, sz: null, szCs: null,
-          w: null, complex: false, highlight: null, shd: null, plain: true, inDel: inDel !== null,
+        run = { start, texts: [], vanish: null, web: false, colour: null, colourName: null, mapped: false, effects: new Map(),
+          style: null, shown: false, coloured: false, sz: null, szCs: null, w: null, complex: false, highlight: null, shd: undefined, plain: true, inDel: inDel !== null,
           shape: hiddenShapes.length > 0, fallback: fallbacks.length > 0 }
       } else if (run !== null && parent === 'w:rPr' && grandparent === 'w:r') {
-        if ((tag === 'w:vanish' || tag === 'w:specVanish') && ooxmlOn(attrs)) {
-          run.vanish = tag
+        if (tag === 'w:vanish' || tag === 'w:specVanish') {
+          if (ooxmlOn(attrs)) run.vanish = tag
+          else if (tag === 'w:vanish') run.shown = true
         } else if (tag === 'w:webHidden' && ooxmlOn(attrs)) {
           run.web = true
+        } else if (tag === 'w:rStyle') {
+          run.style = attrs.get('w:val') ?? null
+        } else if (W14_EFFECTS.has(tag) || TEXT_EFFECTS.has(tag)) {
+          filled = run.effects.get(tag)
+          sayEffect(run.effects, tag, W14_EFFECTS.has(tag) || !effectOff(attrs))
         } else if (tag === 'w:color') {
-          const theme = attrs.get('w:themeColor') ?? ''
-          if (theme === 'background1' || theme === 'light1') {
-            run.colour = [255, 255, 255, 1]
-            run.colourName = `themeColor ${theme}`
-          } else {
-            const c = parseColour(attrs.get('w:val') ?? 'auto')
-            if (c !== null && typeof c !== 'string') {
-              run.colour = c
-              run.colourName = attrs.get('w:val') ?? null
-            }
+          const found = themedColour(attrs, mapping)
+          run.coloured = true
+          if (found !== null) {
+            run.colour = found.colour
+            run.colourName = found.name
+            run.mapped = found.mapped
           }
         } else if (tag === 'w:sz' || tag === 'w:szCs' || tag === 'w:w') {
-          const v = attrs.get('w:val') ?? ''
-          // Leading zeros go first; a size of more than nine digits is no tiny font.
-          const digits = v.replace(/^0+/, '') || '0'
-          if (/^[0-9]+$/.test(v) && digits.length <= 9) {
-            if (tag === 'w:sz') run.sz = Number(digits)
-            else if (tag === 'w:szCs') run.szCs = Number(digits)
-            else run.w = Number(digits)
+          const size = halfPoints(attrs.get('w:val') ?? '')
+          if (size !== null) {
+            if (tag === 'w:sz') run.sz = size
+            else if (tag === 'w:szCs') run.szCs = size
+            else run.w = size
           }
         } else if ((tag === 'w:rtl' || tag === 'w:cs') && ooxmlOn(attrs)) {
           run.complex = true
@@ -2765,6 +3243,16 @@ function findHiddenDocxPart(name: string, xml: CPs, page: Colour | null): Rec[] 
           const h = HIGHLIGHT.get(attrs.get('w:val') ?? 'none')
           if (h !== undefined) run.highlight = [h[0], h[1], h[2], 1]
         }
+      } else if (run !== null && tag === 'w14:noFill' && (parent === 'w14:textOutline' || parent === 'w14:textFill') &&
+        grandparent === 'w:rPr' && stack[stack.length - 3] === 'w:r') {
+        // Said to paint nothing: it cannot be what makes the letters seen. The
+        // run's own word only, never what it was before a tracked change.
+        if (filled !== true) run.effects.set(parent, false)
+      } else if (run !== null && parent?.startsWith('mc:') === true && (W14_EFFECTS.has(tag) || TEXT_EFFECTS.has(tag)) && !effectOff(attrs)) {
+        const at = wrappedProperties(stack)
+        if (at === -2 || (at > 0 && stack[at - 1] === 'w:r')) wrapped = wrapEffect(run.effects, tag)
+      } else if (run !== null && tag === 'w14:noFill' && wrapped !== null && wrapped.tag === parent && grandparent?.startsWith('mc:') === true) {
+        unwrapEffect(run.effects, wrapped)
       } else if (run !== null && parent === 'w:r' && !RUN_TEXT_CHILDREN.has(tag)) {
         run.plain = false
       }
@@ -2778,52 +3266,108 @@ function findHiddenDocxPart(name: string, xml: CPs, page: Colour | null): Rec[] 
       if (r.inDel) continue
       const text = htmlUnescape(r.texts.join(''))
       if (isBlank(text)) continue
+      const para = paras[paras.length - 1]
+      const floor = boxes[boxes.length - 1] ?? 0
+      const inTable = cells.length > floor
+      // What the run leaves unsaid, its styles say. Words a style hides are
+      // listed and never removed: the style is its author's design.
+      const look = grounds.look(r.style, para?.style ?? null)
+      let styled = false
+      if (r.colour === null && !r.coloured && look.colour !== null) {
+        styled = true
+        r.colour = look.colour.colour
+        r.colourName = look.colour.name
+        // In a table its style may come before the paragraph's.
+        r.mapped = look.colour.mapped || (!look.own && inTable && tables[tables.length - 1] === true)
+      }
       // A right-to-left or complex-script run is sized by w:szCs.
       const size = r.complex && r.szCs !== null ? r.szCs : r.sz
       const sizeTag = r.complex && r.szCs !== null ? 'szCs' : 'sz'
+      const styleSize = r.complex ? (look.szCs ?? look.sz) : look.sz
       let hit: [HiddenKind, string] | null = null
       if (r.fallback) {
         // judged as a whole when its mc:AlternateContent closes
       } else if (r.vanish !== null) {
         hit = ['hidden-run', r.vanish]
+        styled = false
+      } else if (look.vanish && !r.shown) {
+        hit = ['hidden-run', 'w:vanish in a style']
+        styled = true
       } else if (r.shape) {
         hit = ['hidden-run', 'hidden shape']
+        styled = false
       } else if (r.web) {
         hit = ['web-hidden', 'w:webHidden']
+        styled = false
       } else if (size !== null && size <= TINY_HALF_POINTS) {
         hit = ['tiny-font', `w:${sizeTag} ${String(size)} (half-points)`]
+        styled = false
       } else if (r.w !== null && r.w <= TINY_CHARACTER_SCALE) {
         hit = ['tiny-font', `w:w ${String(r.w)}%`]
+        styled = false
+      } else if (size === null && styleSize !== null && styleSize <= TINY_HALF_POINTS) {
+        hit = ['tiny-font', `w:${sizeTag} ${String(styleSize)} (half-points) in a style`]
+        styled = true
       } else if (r.colour !== null) {
-        let bg: Background | null = r.highlight ?? r.shd
-        if (bg === null && para !== null) bg = para.bg
-        if (bg === null && cells.length > 0) {
-          bg = cells[cells.length - 1] ?? null
-          if (bg === null && tables[tables.length - 1] === true) bg = UNKNOWN
+        // Nearest first. Undefined says nothing and asks the next; null says
+        // none ("No Color"), which ends its level: no style of it is asked.
+        const inline: (Background | null | undefined)[] = [r.highlight ?? undefined, r.shd, grounds.run(r.style, 'character'), grounds.run(para?.style ?? null, 'paragraph')]
+        /** Behind a paragraph: its own word, else its style's. */
+        const behind = (open: (typeof paras)[number]): Background | null =>
+          (open.bg !== undefined ? open.bg : grounds.para(open.style)) ?? null
+        let bg: Background | null = inline.find((one) => one !== undefined) ?? null
+        if (bg === null && para !== undefined) {
+          bg = behind(para)
+          if (bg !== null && para.cut) bg = UNKNOWN
         }
-        if (bg === null) bg = page
-        const judged = colourHidden(r.colour, bg)
+        const cell = cells[cells.length - 1]
+        if (bg === null && cell !== undefined && inTable) {
+          // An outer cell shows through the table inside it: seen, not judged.
+          bg = cell.own ?? (cell.outside || tables[cells.length - 1] === true ? UNKNOWN : null)
+        }
+        if (bg === null) bg = boxes.length > 0 ? UNKNOWN : page.ground
         const colourName = r.colourName ?? 'None'
-        if (judged !== null) {
+        /** Every colour that may be behind the words: a text box's own surroundings count too. */
+        const near = (): readonly (Background | null)[] => {
+          const colours: (Background | null)[] = [page.declared]
+          for (const open of paras.slice(-NEAR)) {
+            const one: Background | null = behind(open)
+            colours.push(one)
+          }
+          for (const open of cells.slice(-NEAR)) colours.push(open.own)
+          return colours
+        }
+        const judged = colourHidden(r.colour, bg)
+        if (judged !== null && ([...r.effects.values()].includes(true) || grounds.drawn(r.effects, r.style, para?.style ?? null, tableStyles.slice(-NEAR)))) {
+          hit = ['unknown-colour', `w:color ${colourName}, drawn with a text effect`]
+        } else if (judged !== null && r.mapped) {
+          hit = ['unknown-colour', `w:color ${colourName}, which the theme may map to another colour`]
+        } else if (judged !== null) {
           hit = ['invisible-colour', judged[0].replace(hex3(r.colour), () => colourName)]
-        } else if (bg === UNKNOWN && colourHidden(r.colour, null) !== null) {
-          // Light text where a table style or a pattern may or may not
-          // shade it: neither visible nor hidden on what is seen here.
+        } else if (bg === UNKNOWN && mayBeLost(r.colour, near())) {
+          // The words may be lost on what a style, a pattern or a drawing puts
+          // behind them, or read well: neither is known on what is seen here.
           hit = ['unknown-colour', `w:color ${colourName} on a background this module cannot see`]
         }
+      }
+      const table = inTable ? (hiding[tables.length - 1] ?? null) : null
+      if (hit === null && ((table === 'vanish' && !r.shown) || (table === 'white' && r.colour === null && !r.coloured))) {
+        // The table's style hides words or draws them white somewhere: which cells is not worked out.
+        hit = ['unknown-style', 'w:tblStyle, which may hide it']
       }
       if (hit === null) {
         last = null
         continue
       }
-      const removable = r.plain && !HIDDEN_UNJUDGED_KINDS.has(hit[0])
-      if (last !== null && last.kind === hit[0]) {
+      const removable = r.plain && !styled && !HIDDEN_UNJUDGED_KINDS.has(hit[0])
+      if (last !== null && last.kind === hit[0] && last.styled === styled) {
         last.spans.push([r.start, end])
         last.pieces?.push(text)
         last.removable = last.removable && removable
       } else {
         const rec: DocxRec = makeRecord(hit[0], 'docx', name, '', [[r.start, end]], removable, hit[1])
         rec.pieces = [text]
+        rec.styled = styled
         rec.paragraph = paragraphIndex(paraStarts, r.start)
         records.push(rec)
         last = rec
@@ -2845,12 +3389,19 @@ function findHiddenDocxPart(name: string, xml: CPs, page: Colour | null): Rec[] 
         last = rec
       }
     } else if (tag === 'w:p') {
-      para = null
+      paras.pop()
+      // Words after a text box, in the paragraph that holds it: its shading is seen, not judged.
+      const outer = paras[paras.length - 1]
+      if (outer !== undefined) outer.cut = true
       last = null
+    } else if (tag === 'w:txbxContent') {
+      boxes.pop()
     } else if (tag === 'w:tc' && cells.length > 0) {
       cells.pop()
     } else if (tag === 'w:tbl' && tables.length > 0) {
       tables.pop()
+      hiding.pop()
+      tableStyles.pop()
     } else if (tag === 'mc:Fallback' && fallbacks.length > 0) {
       fallbacks.pop()
     } else if (tag === 'mc:AlternateContent' && alternates.length > 0) {
@@ -2860,10 +3411,15 @@ function findHiddenDocxPart(name: string, xml: CPs, page: Colour | null): Rec[] 
   }
   return records.map((rec) => {
     setText(rec, collapse((rec.pieces ?? []).join('')))
-    const { pieces: _pieces, ...plain } = rec
+    const { pieces: _pieces, styled: _styled, ...plain } = rec
     return plain
   })
 }
+
+/** A page background whose colour is not written: the theme's alone, or a drawn one. */
+const PAGE_UNREAD = /<v:background[ \t\n\r/>]|<w:background(?=[ \t\n\r])(?![^<>]*[ \t\n\r]w:color="[0-9A-Fa-f]{6}")[^<>]*w:themeColor=/
+const PAGE_SHOWN = /<w:displayBackgroundShape(?![^<>]*w:val="(?:0|false|off)")[ \t\n\r/>]/
+const MAPPED_LIGHT = /<w:clrSchemeMapping[ \t\n\r](?![^<>]*w:bg1="(?!light1")[^"]*")/
 
 function docxPageColour(document: string): Colour | null {
   const m = PAGE_COLOUR.exec(document)
@@ -2936,15 +3492,28 @@ function docxPartOrder(parts: HiddenParts): string[] {
 
 function findHiddenDocxRecs(parts: HiddenParts): Rec[] {
   let records: Rec[] = []
-  const page = docxPageColour(parts['word/document.xml'] ?? '')
-  for (const name of Object.keys(parts).sort(byCodepoint)) {
+  const names = Object.keys(parts).sort(byCodepoint)
+  const document = parts['word/document.xml'] ?? ''
+  const settings = parts['word/settings.xml']
+  const declared = docxPageColour(document)
+  let paper: Background | null = declared
+  // A theme colour with none written beside it, or a picture or gradient.
+  if (PAGE_UNREAD.test(document)) paper = UNKNOWN
+  // Word shows the page colour only when the settings say so; web layout always does.
+  else if (declared !== null && settings !== undefined && !PAGE_SHOWN.test(settings) && colourHidden(declared, null) === null) paper = UNKNOWN
+  const mapping = settings === undefined ? null : MAPPED_LIGHT.test(settings) || !settings.includes('w:clrSchemeMapping') ? 'light' : 'other'
+  const grounds = styleGrounds(parts['word/styles.xml'], mapping)
+  const drawn = new Map(names.filter((n) => HIDDEN_DOCX_PARTS.test(n)).map((n) => [n, drawings(parts[n] ?? '')]))
+  const covered = [...drawn].some(([n, found]) => HEADER_OR_FOOTER.test(n) && found.reach)
+  for (const name of names) {
     const xml = toCodePoints(parts[name] ?? '')
+    const page: Page = { ground: covered || drawn.get(name)?.own === true ? UNKNOWN : paper, declared }
     // A stray comments part makes comment removal unsafe (below), so its
     // comments are listed and never removed.
     if (name === 'word/comments.xml' || HIDDEN_STRAY_COMMENTS.test(name)) {
       records = records.concat(findDocxComments(xml, name))
     } else if (HIDDEN_DOCX_PARTS.test(name)) {
-      records = records.concat(findHiddenDocxPart(name, xml, page))
+      records = records.concat(findHiddenDocxPart(name, xml, page, grounds, mapping))
     }
   }
   const order = new Map(docxPartOrder(parts).map((n, i) => [n, i]))
@@ -3236,30 +3805,51 @@ interface OdtStyle {
   colourName?: string
   hasBg?: true
   bg?: Background | null
+  parent?: string
+  family?: string
+  /** "Automatic" colour, said outright: no parent's is used. */
+  automatic?: true
+  /** Letters drawn with an outline, a shadow or a relief. */
+  effect?: true
+  /** A drawing in this style lies behind the text. */
+  behind?: true
   size?: [number, string]
 }
+
+/** A style, a family's default, a page's layout: each kept under a name of its own kind. */
+const ODT_STYLE = new Set(['style:style', 'style:default-style', 'style:page-layout'])
+/** The property elements whose `fo:background-color` lies behind text. */
+const ODT_PAINTED = new Set(['style:text-properties', 'style:paragraph-properties', 'style:table-cell-properties',
+  'style:table-row-properties', 'style:table-column-properties', 'style:table-properties', 'style:section-properties',
+  'style:graphic-properties', 'style:page-layout-properties'])
 
 function odtStyles(xml: CPs): Map<string, OdtStyle> {
   const styles = new Map<string, OdtStyle>()
   let current: OdtStyle | null = null
   for (const tok of xmlTokens(xml)) {
     if (tok.kind === 'text') continue
-    if ((tok.kind === 'start' || tok.kind === 'empty') && tok.name === 'style:style') {
+    if ((tok.kind === 'start' || tok.kind === 'empty') && ODT_STYLE.has(tok.name)) {
       const st: OdtStyle = {}
-      styles.set(tok.attrs.get('style:name') ?? '', st)
+      const parent = tok.attrs.get('style:parent-style-name')
+      if (parent !== undefined) st.parent = parent
+      const family = tok.attrs.get('style:family')
+      if (family !== undefined) st.family = family
+      const name = tok.attrs.get('style:name') ?? ''
+      styles.set(tok.name === 'style:style' ? name : tok.name === 'style:default-style' ? `default ${family ?? ''}` : `page ${name}`, st)
       current = tok.kind === 'empty' ? null : st
-    } else if (tok.kind === 'end' && tok.name === 'style:style') {
+    } else if (tok.kind === 'end' && ODT_STYLE.has(tok.name)) {
       current = null
     } else if (
       current !== null &&
       (tok.kind === 'start' || tok.kind === 'empty') &&
-      (tok.name === 'style:text-properties' || tok.name === 'style:paragraph-properties')
+      ODT_PAINTED.has(tok.name)
     ) {
       const a = tok.attrs
       if (tok.name === 'style:text-properties') {
         const display = asciiLower(a.get('text:display') ?? '')
         if (display === 'none' || display === 'true') current.displayNone = true
         const raw = a.get('fo:color')
+        if ((a.get('style:use-window-font-color') ?? '') === 'true') current.automatic = true
         if ((a.get('style:use-window-font-color') ?? '') !== 'true' && raw !== undefined) {
           const c = parseColour(raw)
           if (c !== null) {
@@ -3287,12 +3877,35 @@ function odtStyles(xml: CPs): Map<string, OdtStyle> {
           current.bg = typeof c === 'string' ? UNKNOWN : (c[3] ?? 1) >= 0.5 ? c : null
         }
       }
+      const fill = a.get('draw:fill')
+      if (fill !== undefined && fill !== 'none') {
+        const c = fill === 'solid' && !a.has('draw:opacity') ? parseColour(a.get('draw:fill-color') ?? '') : null
+        current.hasBg = true
+        current.bg = c !== null && typeof c !== 'string' ? c : UNKNOWN
+      }
+      if (a.get('style:run-through') === 'background') current.behind = true
+      if (
+        a.get('style:text-outline') === 'true' ||
+        !['none', undefined].includes(a.get('fo:text-shadow')) ||
+        !['none', undefined].includes(a.get('style:font-relief'))
+      ) {
+        current.effect = true
+      }
+    } else if (current !== null && tok.kind !== 'end' && tok.name === 'style:background-image' && tok.attrs.size > 0) {
+      current.hasBg = true
+      current.bg = UNKNOWN
     }
   }
   return styles
 }
 
 const ODT_STYLED = new Set(['text:p', 'text:h', 'text:span', 'text:a'])
+const ODT_BOXES: ReadonlyMap<string, string> = new Map([
+  ['table:table', 'table'],
+  ['table:table-row', 'table-row'],
+  ['table:table-cell', 'table-cell'],
+  ['text:section', 'section'],
+])
 
 interface OdtNode {
   name: string
@@ -3301,6 +3914,12 @@ interface OdtNode {
   colour: Colour | null
   colourName: string | null
   bg: Background | null
+  /** The colours that may be behind it, the nearest last. */
+  near: readonly Background[]
+  effect: boolean
+  /** The colour, or the size, is a named style's. */
+  styledColour: boolean
+  styledSize: boolean
   size: [number, string] | null
   colourOwner: number | null
   sizeOwner: number | null
@@ -3328,15 +3947,78 @@ function findHiddenOdtRecs(parts: HiddenParts): Rec[] {
   if (source === undefined) return []
   const xml = toCodePoints(source)
   const styles = odtStyles(xml)
+  const other = parts['styles.xml'] ?? ''
+  const unread = other === UNREAD_STYLES
+  const otherXml = toCodePoints(other)
+  const named = odtStyles(otherXml)
+  const lookUp = (name: string): OdtStyle | undefined => styles.get(name) ?? named.get(name)
+  /** What a style puts behind its text: its own word, a parent's, the family's default. Undefined: nothing says. */
+  const groundOf = (st: OdtStyle | undefined, family: string): Background | null | undefined => {
+    let at = st
+    for (let depth = 0; at !== undefined && depth < STYLE_DEPTH; depth += 1) {
+      if (at.hasBg === true) return at.bg ?? null
+      at = at.parent === undefined ? undefined : (named.get(at.parent) ?? styles.get(at.parent))
+    }
+    return unread ? UNKNOWN : lookUp(`default ${family}`)?.bg
+  }
+  /** A style's letters: its own word over its parents', over the family's default. */
+  const drawnBy = (st: OdtStyle, family: string): OdtStyle => {
+    const chain: OdtStyle[] = []
+    let at: OdtStyle | undefined = st
+    for (let depth = 0; at !== undefined && depth < STYLE_DEPTH; depth += 1) {
+      chain.push(at)
+      at = at.parent === undefined ? undefined : lookUp(at.parent)
+    }
+    const base = lookUp(`default ${family}`)
+    if (base !== undefined) chain.push(base)
+    const out: OdtStyle = {}
+    for (const one of chain) {
+      if (out.colour === undefined && out.automatic === undefined) {
+        if (one.automatic === true) out.automatic = true
+        else if (one.colour !== undefined) {
+          out.colour = one.colour
+          if (one.colourName !== undefined) out.colourName = one.colourName
+        }
+      }
+      if (out.size === undefined && one.size !== undefined) out.size = one.size
+      if (one.effect === true) out.effect = true
+      if (one.displayNone === true) out.displayNone = true
+    }
+    return out
+  }
+  const paint = (node: OdtNode, ground: Background | null | undefined): void => {
+    // "transparent" shows what is behind it.
+    if (ground === undefined || ground === null) return
+    node.bg = ground
+    if (ground !== UNKNOWN) node.near = [...node.near.slice(1 - NEAR), ground]
+  }
+  /** A drawing placed behind the text, in the body or on the master page. */
+  const behindText = (tokens: readonly XmlToken[]): boolean =>
+    tokens.some((tok) => {
+      if (tok.kind === 'text' || !tok.name.startsWith('draw:')) return false
+      let at = lookUp(tok.attrs.get('draw:style-name') ?? '')
+      for (let depth = 0; at !== undefined && depth < STYLE_DEPTH; depth += 1) {
+        if (at.behind === true) return true
+        at = at.parent === undefined ? undefined : lookUp(at.parent)
+      }
+      return false
+    })
+  const tokens = xmlTokens(xml)
+  // A page colour, whichever of the pages it is on, and a drawing behind the text.
+  const papers: Background[] = [...styles, ...named].flatMap(([name, st]) => (name.startsWith('page ') && st.hasBg === true && st.bg != null ? [st.bg] : []))
+  const paper: Pick<OdtNode, 'bg' | 'near'> = {
+    bg: unread || papers.some((c) => c === UNKNOWN || colourHidden(c, null) === null) || behindText(tokens) || behindText(xmlTokens(otherXml)) ? UNKNOWN : null,
+    near: papers.slice(0, NEAR),
+  }
   const records: OdtRec[] = []
   let paraCount = 0
   const stack: OdtNode[] = []
   let special: OdtSpecial | null = null
   let whole: OdtRec | null = null
   let current: OdtRec | null = null
-  const plainNode = (name: string): OdtNode => ({ name, start: 0, plain: true, colour: null, colourName: null, bg: null,
-    size: null, colourOwner: null, sizeOwner: null, whole: null })
-  for (const tok of xmlTokens(xml)) {
+  const plainNode = (name: string): OdtNode => ({ name, start: 0, plain: true, colour: null, colourName: null, ...paper,
+    effect: false, styledColour: false, styledSize: false, size: null, colourOwner: null, sizeOwner: null, whole: null })
+  for (const tok of tokens) {
     if (tok.kind === 'text') {
       if (special !== null) {
         const top = stack[stack.length - 1]?.name ?? ''
@@ -3355,9 +4037,14 @@ function findHiddenOdtRecs(parts: HiddenParts): Rec[] {
       if (top.size !== null && top.size[0] <= TINY_FONT_PT) {
         hit = ['tiny-font', top.size[1], top.sizeOwner]
       } else if (top.colour !== null) {
-        if (colourHidden(top.colour, top.bg) !== null) hit = ['invisible-colour', `fo:color ${top.colourName ?? ''}`, top.colourOwner]
-        else if (typeof top.colour === 'string') {
+        if (colourHidden(top.colour, top.bg) !== null) {
+          hit = top.effect
+            ? ['unknown-colour', `fo:color ${top.colourName ?? ''}, drawn with a text effect`, top.colourOwner]
+            : ['invisible-colour', `fo:color ${top.colourName ?? ''}`, top.colourOwner]
+        } else if (typeof top.colour === 'string') {
           hit = ['unknown-colour', `fo:color ${top.colourName ?? ''} cannot be judged`, top.colourOwner]
+        } else if (top.bg === UNKNOWN && mayBeLost(top.colour, top.near)) {
+          hit = ['unknown-colour', `fo:color ${top.colourName ?? ''} on a background this module cannot see`, top.colourOwner]
         }
       }
       if (hit === null) {
@@ -3368,7 +4055,8 @@ function findHiddenOdtRecs(parts: HiddenParts): Rec[] {
         current.spans.push([tok.start, tok.end])
         current.pieces?.push(raw)
       } else {
-        const rec: OdtRec = makeRecord(hit[0], 'odt', 'content.xml', '', [[tok.start, tok.end]], hit[0] !== 'unknown-colour', hit[1])
+        const rec: OdtRec = makeRecord(hit[0], 'odt', 'content.xml', '', [[tok.start, tok.end]],
+          hit[0] === 'tiny-font' ? !top.styledSize : hit[0] !== 'unknown-colour' && !top.styledColour, hit[1])
         rec.pieces = [raw]
         rec.owner = hit[2]
         rec.paragraph = paraCount === 0 ? null : paraCount
@@ -3399,30 +4087,68 @@ function findHiddenOdtRecs(parts: HiddenParts): Rec[] {
         continue
       }
       const parent = stack[stack.length - 1]
-      const node: OdtNode = { name: tag, start, plain: false, colour: null, colourName: null, bg: null, size: null,
-        colourOwner: null, sizeOwner: null, whole: null }
+      const node: OdtNode = { name: tag, start, plain: false, colour: null, colourName: null, ...paper, effect: false,
+        styledColour: false, styledSize: false, size: null, colourOwner: null, sizeOwner: null, whole: null }
       if (parent !== undefined && !parent.plain) {
         node.colour = parent.colour
         node.colourName = parent.colourName
         node.bg = parent.bg
+        node.near = parent.near
+        node.effect = parent.effect
+        node.styledColour = parent.styledColour
+        node.styledSize = parent.styledSize
         node.size = parent.size
         node.colourOwner = parent.colourOwner
         node.sizeOwner = parent.sizeOwner
       }
+      // A drawing, and a table, row or cell that paints: what is behind the words is not judged here.
+      if (tag.startsWith('draw:')) node.bg = UNKNOWN
+      const family = ODT_BOXES.get(tag)
+      if (family !== undefined) {
+        const name = attrs.get(tag === 'text:section' ? 'text:style-name' : 'table:style-name')
+        const st = name === undefined ? undefined : lookUp(name)
+        paint(node, name !== undefined && st === undefined ? UNKNOWN : groundOf(st, family))
+      }
+      if (tag === 'table:table-column') {
+        // A column's colour lies behind the cells that have none; which cells is not worked out.
+        for (const key of ['table:style-name', 'table:default-cell-style-name']) {
+          const st = lookUp(attrs.get(key) ?? '')
+          const ground = st === undefined ? undefined : groundOf(st, 'table-column')
+          if (ground === undefined || ground === null) continue
+          for (let k = stack.length - 1; k >= 0; k -= 1) {
+            const table = entryAt(stack, k)
+            if (table.bg === null || table.bg !== UNKNOWN) {
+              paint(table, ground)
+              table.bg = UNKNOWN
+            }
+            if (table.name === 'table:table') break
+          }
+        }
+      }
       if (ODT_STYLED.has(tag)) {
-        const st = styles.get(attrs.get('text:style-name') ?? '') ?? {}
-        if (st.colour !== undefined) {
-          node.colour = st.colour
-          node.colourName = st.colourName ?? null
+        const name = attrs.get('text:style-name') ?? ''
+        const family = tag === 'text:p' || tag === 'text:h' ? 'paragraph' : 'text'
+        const st: OdtStyle = lookUp(name) ?? {}
+        // What the element's own style says is its writer's doing. What a named
+        // style behind it says is listed too, and never removed: `styled`.
+        const own = styles.get(name) ?? {}
+        const all = drawnBy(st, family)
+        if (all.colour !== undefined || all.automatic === true) {
+          node.colour = all.colour ?? null
+          node.colourName = all.colourName ?? null
           node.colourOwner = start
+          node.styledColour = own.colour === undefined
+          node.effect = false
         }
-        if (st.hasBg === true) node.bg = st.bg ?? null
-        if (st.size !== undefined) {
-          node.size = st.size
+        if (all.effect === true) node.effect = true
+        paint(node, groundOf(st, family))
+        if (all.size !== undefined) {
+          node.size = all.size
           node.sizeOwner = start
+          node.styledSize = own.size === undefined
         }
-        if (st.displayNone === true && whole === null) {
-          const rec: OdtRec = makeRecord('hidden-run', 'odt', 'content.xml', '', [[start, end]], true,
+        if (all.displayNone === true && whole === null) {
+          const rec: OdtRec = makeRecord('hidden-run', 'odt', 'content.xml', '', [[start, end]], own.displayNone === true,
             `text:display="none" (${attrs.get('text:style-name') ?? 'None'})`)
           rec.pieces = []
           rec.paragraph = paraCount === 0 ? null : paraCount

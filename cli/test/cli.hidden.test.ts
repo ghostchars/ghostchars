@@ -148,7 +148,7 @@ describe('inspect: the section', () => {
     expect(result.stderr).toContain(`  ${strings.HIDDEN_NONE_FOUND}`)
     expect(result.stderr).not.toContain(strings.HIDDEN_LEAD)
     expect(strings.HIDDEN_NONE_FOUND).toBe(
-      'No text hidden by inline formatting was found. Stylesheets and document styles are not checked.',
+      'No text hidden by inline formatting was found. HTML stylesheets are not checked, and Word and ODT styles only in part.',
     )
   })
 
@@ -621,6 +621,140 @@ describe('three classes, refusals and package layout', () => {
     const tool = cleanTextResult(page, 'default', undefined, 50, 'html', true)
     expect(tool.structuredContent?.['hidden_content']).toMatchObject({ removed: 0 })
     expect(JSON.stringify(tool.structuredContent?.['hidden_content'])).toContain('"refused"')
+  })
+
+  it('keeps white Word text on a theme-coloured table cell, which a reader can see', async () => {
+    const body =
+      `<?xml version="1.0" encoding="UTF-8"?><w:document ${W_NS}><w:body>` +
+      '<w:tbl><w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:themeFill="accent1"/></w:tcPr>' +
+      '<w:p><w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>Visible heading</w:t></w:r></w:p></w:tc></w:tr></w:tbl>' +
+      '<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>secret words</w:t></w:r></w:p>' +
+      '</w:body></w:document>'
+    const root = tree({ 'table.docx': await packageWith({ 'word/document.xml': body }) })
+    const path = join(root, 'table.docx')
+    const result = runCli(['clean', '--hidden-content', '-i', path])
+    expect(result.stderr).toContain('removed 1 piece of text hidden by formatting')
+    const written = (await readZip(readFileSync(path))).find((entry) => entry.name === 'word/document.xml')
+    const xml = written === undefined ? '' : decodeUtf8(written.data)
+    expect(xml).toContain('Visible heading')
+    expect(xml).not.toContain('secret words')
+  })
+
+  it('still fails white Word text behind a shading or an outline that paints nothing', async () => {
+    const W14 = 'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"'
+    const outline = (inside: string): string => `<w14:textOutline w14:w="9525">${inside}</w14:textOutline>`
+    const docx = (paragraph: string, props: string): Promise<Uint8Array> =>
+      packageWith({
+        'word/document.xml':
+          `<?xml version="1.0" encoding="UTF-8"?><w:document ${W_NS} ${W14}><w:body><w:p>${paragraph}` +
+          `<w:r><w:rPr><w:color w:val="FFFFFF"/>${props}</w:rPr><w:t>The quick brown fox.</w:t></w:r></w:p></w:body></w:document>`,
+      })
+    const shaded = (theme: string): string =>
+      `<w:pPr><w:shd w:val="clear" w:color="auto" w:fill="auto" w:themeFill="${theme}"/></w:pPr>`
+    const root = tree({
+      'none.docx': await docx(shaded('none'), ''),
+      'nofill.docx': await docx('', outline('<w14:noFill/>')),
+      'accent.docx': await docx(shaded('accent1'), ''),
+      'drawn.docx': await docx('', outline('<w14:solidFill><w14:srgbClr w14:val="000000"/></w14:solidFill>')),
+      'tracked.docx': await docx(
+        '',
+        outline('<w14:solidFill><w14:srgbClr w14:val="000000"/></w14:solidFill>') +
+          `<w:rPrChange w:id="1" w:author="a"><w:rPr>${outline('<w14:noFill/>')}</w:rPr></w:rPrChange>`,
+      ),
+      'both.docx': await docx('', `${outline('<w14:noFill/>')}<w14:glow w14:rad="63500"/>`),
+    })
+    const code = (name: string): number | null => runCli(['inspect', '--hidden-content', name], { cwd: root }).code
+    expect(code('none.docx')).toBe(1)
+    expect(code('nofill.docx')).toBe(1)
+    // These can be read, so they are listed and never counted or removed.
+    expect(code('accent.docx')).toBe(0)
+    expect(code('drawn.docx')).toBe(0)
+    expect(code('both.docx')).toBe(0)
+    // What the outline was before a tracked change says nothing about it now.
+    expect(code('tracked.docx')).toBe(0)
+    runCli(['clean', '--hidden-content', '-i', join(root, 'tracked.docx')])
+    const kept = (await readZip(readFileSync(join(root, 'tracked.docx')))).find((entry) => entry.name === 'word/document.xml')
+    expect(kept === undefined ? '' : decodeUtf8(kept.data)).toContain('The quick brown fox.')
+  })
+
+  it('keeps white Word text that a style draws or shades, and still takes out what nothing draws', async () => {
+    const W14 = 'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"'
+    const RELS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    const NONE = '<w14:textOutline w14:w="9525"><w14:noFill/></w14:textOutline>'
+    const docx = (paragraph: string, rPr: string, styles: string): Promise<Uint8Array> =>
+      packageWith({
+        'word/document.xml':
+          `<?xml version="1.0" encoding="UTF-8"?><w:document ${W_NS} ${W14}><w:body><w:p>${paragraph}` +
+          `<w:r><w:rPr>${rPr}</w:rPr><w:t>The quick brown fox.</w:t></w:r></w:p></w:body></w:document>`,
+        'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="s" Type="${RELS}/styles" Target="styles.xml"/></Relationships>`,
+        'word/styles.xml': `<w:styles ${W_NS} ${W14}>${styles}</w:styles>`,
+      })
+    const white = '<w:color w:val="FFFFFF"/>'
+    const inP = '<w:pPr><w:pStyle w:val="P"/></w:pPr>'
+    const style = (type: string, id: string, rPr: string, more = ''): string =>
+      `<w:style w:type="${type}" w:styleId="${id}">${more}<w:rPr>${rPr}</w:rPr></w:style>`
+    const kept: Record<string, Uint8Array> = {}
+    for (const effect of ['w:shadow', 'w:emboss', 'w:imprint', 'w:outline']) {
+      const drawn = `<${effect}/>`
+      const at = (place: string): string => `${effect.slice(2)}-${place}.docx`
+      kept[at('run')] = await docx('', `<w:rStyle w:val="R"/>${white}`, style('character', 'R', drawn))
+      kept[at('paragraph')] = await docx(inP, white + NONE, style('paragraph', 'P', drawn))
+      kept[at('parent')] = await docx(inP, white + NONE, style('paragraph', 'A', drawn) + style('paragraph', 'P', '', '<w:basedOn w:val="A"/>'))
+      kept[at('defaults')] = await docx('', white, `<w:docDefaults><w:rPrDefault><w:rPr>${drawn}</w:rPr></w:rPrDefault></w:docDefaults>`)
+    }
+    // No effect at all: the ground is the style's.
+    kept['shaded.docx'] = await docx(inP, white, '<w:style w:type="paragraph" w:styleId="P"><w:pPr><w:shd w:val="clear" w:fill="1F3864"/></w:pPr></w:style>')
+    const gone = {
+      'off.docx': await docx(inP, `${white}<w:shadow w:val="0"/>`, style('paragraph', 'P', '<w:shadow/>')),
+      'plain.docx': await docx(inP, white + NONE, style('paragraph', 'P', '')),
+    }
+    const root = tree({ ...kept, ...gone })
+    const words = async (name: string): Promise<string> => {
+      const entry = (await readZip(readFileSync(join(root, name)))).find((part) => part.name === 'word/document.xml')
+      return entry === undefined ? '' : decodeUtf8(entry.data)
+    }
+    const names = Object.keys(kept)
+    const inspected = runCli(['inspect', '--hidden-content', '--json', ...names], { cwd: root })
+    expect(inspected.code).toBe(0)
+    // Listed for a person to look at, all but the one that is plainly visible.
+    expect(inspected.stdout.match(/"unknown-colour"/g)).toHaveLength(names.length - 1)
+    runCli(['clean', '--hidden-content', '-i', ...names, ...Object.keys(gone)], { cwd: root })
+    for (const name of names) expect(await words(name), name).toContain('The quick brown fox.')
+    for (const name of Object.keys(gone)) expect(await words(name), name).not.toContain('The quick brown fox.')
+  })
+
+  it('does not pass a Word file whose styles cannot be read, and still keeps its words', async () => {
+    const RELS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    const docx = (rPr: string, styles: string): Promise<Uint8Array> =>
+      packageWith({
+        'word/document.xml':
+          `<?xml version="1.0" encoding="UTF-8"?><w:document ${W_NS}><w:body><w:p>` +
+          `<w:r><w:rPr>${rPr}</w:rPr><w:t>The quick brown fox.</w:t></w:r></w:p></w:body></w:document>`,
+        'word/_rels/document.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="s" Type="${RELS}/styles" Target="styles.xml"/></Relationships>`,
+        'word/styles.xml': styles,
+      })
+    const unread = '<?xml version="1.0" encoding="x-none"?><w:styles/>'
+    const white = '<w:color w:val="FFFFFF"/>'
+    const root = tree({
+      'white.docx': await docx(white, unread),
+      'vanish.docx': await docx('<w:vanish/>', unread),
+      'read.docx': await docx('', `<w:styles ${W_NS}/>`),
+    })
+    const inspect = (name: string, ...flags: string[]): ReturnType<typeof runCli> => runCli(['inspect', ...flags, name], { cwd: root })
+    const flagged = inspect('white.docx', '--hidden-content')
+    expect(flagged.code).toBe(2)
+    expect(flagged.stderr).toContain(strings.HIDDEN_STYLES_UNREAD)
+    expect(inspect('white.docx', '--hidden-content', '--json').stdout).toContain('"stylesUnread": true')
+    // Without the flag nothing about hidden text sets an exit code.
+    expect(inspect('white.docx').code).toBe(0)
+    // Text the run hides itself still fails the file.
+    expect(inspect('vanish.docx', '--hidden-content').code).toBe(1)
+    const read = inspect('read.docx', '--hidden-content')
+    expect(read.code).toBe(0)
+    expect(read.stderr).not.toContain(strings.HIDDEN_STYLES_UNREAD)
+    runCli(['clean', '--hidden-content', '-i', join(root, 'white.docx')])
+    const kept = (await readZip(readFileSync(join(root, 'white.docx')))).find((entry) => entry.name === 'word/document.xml')
+    expect(kept === undefined ? '' : decodeUtf8(kept.data)).toContain('The quick brown fox.')
   })
 
   it('reads a Word main part where its relationships put it, and refuses a part named twice', async () => {

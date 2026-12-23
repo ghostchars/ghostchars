@@ -26,9 +26,9 @@
 import { find } from '@ghostchars/engine'
 import { findHiddenParts, findHiddenText, HiddenRemovalRefused, removeHiddenParts } from '@ghostchars/engine/hidden'
 import type { CleanOptions, Finding, HiddenParts, HiddenRecord } from '@ghostchars/engine'
-import { cleanDocxEntries, docxLayout, inspectDocxEntries, PackageUnreadError } from '@ghostchars/engine/docx'
+import { cleanDocxEntries, docxLayout, hiddenSideParts, inspectDocxEntries, PackageUnreadError } from '@ghostchars/engine/docx'
 import type { DocumentExtras, DocxReport } from '@ghostchars/engine/docx'
-import { cleanHtml, htmlText, inspectHtml } from '@ghostchars/engine/html'
+import { cleanHtml, htmlText, inspectHtml, UNREAD_STYLES } from '@ghostchars/engine/html'
 import type { HtmlReport } from '@ghostchars/engine/html'
 import { cleanOdtEntries, inspectOdtEntries, odtLayout } from '@ghostchars/engine/odt'
 import type { OdtReport } from '@ghostchars/engine/odt'
@@ -298,6 +298,9 @@ function rolesOf(kind: PackageKind, entries: readonly ZipEntry[]): ReadonlyMap<s
  * The parts the detector reads, each decoded by the encoding it is stored in,
  * strictly. One that cannot be read makes the whole file "not checked", with
  * the part and the reason, because reading it as garbage would report nothing.
+ * A styles part that cannot be read does not: words a style may draw are then
+ * listed and kept, and the scan says that it is not complete, so the gate
+ * does not pass the file.
  */
 function hiddenParts(kind: PackageKind, entries: readonly ZipEntry[]): DecodedParts | { readonly reason: string } {
   const roles = rolesOf(kind, entries)
@@ -313,6 +316,8 @@ function hiddenParts(kind: PackageKind, entries: readonly ZipEntry[]): DecodedPa
     real.set(canonical, entry.name)
     encodings.set(entry.name, decoded.encoding)
   }
+  // The styles and settings too, or white words on a dark style would look hidden.
+  Object.assign(parts, hiddenSideParts(kind, entries))
   return { parts, real, encodings }
 }
 
@@ -324,10 +329,10 @@ function recordsIn(kind: PackageKind, decoded: DecodedParts): readonly HiddenRec
   })
 }
 
-function scanOf(kind: PackageKind, entries: readonly ZipEntry[]): HiddenScan {
-  const decoded = hiddenParts(kind, entries)
+function scanOf(kind: PackageKind, entries: readonly ZipEntry[], decoded = hiddenParts(kind, entries)): HiddenScan {
   if ('reason' in decoded) return { checked: false, reason: decoded.reason }
-  return { checked: true, records: recordsIn(kind, decoded) }
+  const records = recordsIn(kind, decoded)
+  return Object.values(decoded.parts).includes(UNREAD_STYLES) ? { checked: true, records, stylesUnread: true } : { checked: true, records }
 }
 
 /**
@@ -446,10 +451,7 @@ export async function cleanPackage(
     const read = await readZip(bytes)
     const inspection = kind === 'docx' ? inspectDocxEntries(read) : inspectOdtEntries(read)
     const decoded = hiddenParts(kind, read)
-    const found: HiddenScan =
-      'reason' in decoded
-        ? { checked: false, reason: decoded.reason }
-        : { checked: true, records: recordsIn(kind, decoded) }
+    const found = scanOf(kind, read, decoded)
     let stripped: { readonly entries: readonly ZipEntry[]; readonly removed: number } = { entries: read, removed: 0 }
     if (removeHidden) {
       if ('reason' in decoded) return { ok: false, failure: 'hidden-unchecked', reason: decoded.reason }

@@ -23,6 +23,7 @@
         "tools/gen_golden.py",
         "**/node_modules/**",
         "**/dist/**",
+        "**/dist-e2e/**",
         "**/out/**",
         "**/.venv/**"
       ],

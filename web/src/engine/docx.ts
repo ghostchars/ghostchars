@@ -3,10 +3,11 @@ import { clean, type CleanOptions, find, type Finding } from '@/engine'
 import {
   blankTags,
   cleanXmlTextNodes,
-  findXmlText,
+  xmlTextNodes,
   htmlUnescape,
   pythonStrip,
   tagText,
+  UNREAD_STYLES,
 } from './html'
 import {
   decodeXmlPart,
@@ -151,6 +152,8 @@ export interface DocumentExtras {
 export interface DocxInspection {
   /** The document's visible text, concatenated across body parts. */
   readonly text: string
+  /** The same text, node by node: the clean judges each one alone. */
+  readonly nodes: readonly string[]
   /** Character findings in that text, positions relative to it. */
   readonly findings: readonly Finding[]
   /**
@@ -241,6 +244,8 @@ export interface DocxLayout {
   /** Body part names, in package order. */
   readonly text: readonly string[]
   readonly settings: string | null
+  /** The styles parts the main part names and the package holds. Word knows one. */
+  readonly styles: readonly string[]
   readonly core: string | null
   readonly app: string | null
   readonly custom: string | null
@@ -500,9 +505,11 @@ export function docxLayout(entries: readonly ZipEntry[]): DocxLayout {
     ['footer', 0],
   ])
   const single = new Map<string, string>()
+  const styles = new Set<string>()
   const mainRels = relationships(names, main)
   for (const [type, target] of mainRels) {
     const real = realOf(target)
+    if (type === 'styles' && real !== null) styles.add(real)
     if (real === null && DOCX_SCANNED_TYPES.has(type)) {
       throw new PackageUnreadError(`the ${type} part its relationships name is not in the package`)
     }
@@ -571,7 +578,7 @@ export function docxLayout(entries: readonly ZipEntry[]): DocxLayout {
     const rels = real === main ? mainRels : relationships(names, real)
     if (rels.some(([type]) => type === 'aFChunk')) throw new PackageUnreadError(ALT_CHUNK_REASON)
   }
-  return { roles, text, ...found }
+  return { roles, text, ...found, styles: [...styles] }
 }
 
 /**
@@ -637,13 +644,12 @@ export function inspectDocxEntries(entries: readonly ZipEntry[]): DocxInspection
   }
 
   const textParts = layout.text
-  let text = ''
-  for (const name of textParts) {
-    text += findXmlText(partText(parts, name, unreadableParts), W_T_RE)
-  }
+  const nodes = textParts.flatMap((name) => xmlTextNodes(partText(parts, name, unreadableParts), W_T_RE))
+  const text = nodes.join('')
 
   return {
     text,
+    nodes,
     findings: find(text),
     unreadableParts,
     textParts,
@@ -768,4 +774,30 @@ export async function cleanDocxEntries(
   }
 
   return { bytes: await writeZip(out), changedNodes, changedParts, unreadableParts }
+}
+
+/**
+ * What the detector of hidden text (`./hidden.ts`) needs to know what lies
+ * behind the words and how they are drawn, and never cleans: the styles, and
+ * Word's settings (whether the page colour shows, how the theme's colours are
+ * mapped). Handed over beside the text parts. Styles are the part the document
+ * names, whatever it is called; one that cannot be read, or two of them, mean
+ * any style may shade the words, or draw them.
+ */
+export function hiddenSideParts(format: 'docx' | 'odt', entries: readonly ZipEntry[]): Record<string, string> {
+  const read = (name: string): string | null => {
+    const entry = entries.find((candidate) => candidate.name === name)
+    const decoded = entry === undefined ? null : decodeXmlPart(entry.data)
+    return decoded?.ok === true ? decoded.text : null
+  }
+  if (format === 'odt') {
+    const entry = entries.find((candidate) => candidate.name.toLowerCase() === 'styles.xml')
+    return entry === undefined ? {} : { 'styles.xml': read(entry.name) ?? UNREAD_STYLES }
+  }
+  const { styles, settings } = docxLayout(entries)
+  const [first] = styles
+  return {
+    'word/settings.xml': settings === null ? '' : (read(settings) ?? ''),
+    ...(first === undefined ? {} : { 'word/styles.xml': (styles.length > 1 ? null : read(first)) ?? UNREAD_STYLES }),
+  }
 }

@@ -4,8 +4,9 @@
  *
  * The engine (`findHiddenText`, `findHiddenParts`) judges only what is written
  * inline: style attributes, `hidden`, `<font color>`, Word run, paragraph and
- * cell properties, ODF automatic styles. Stylesheets, classes and document
- * style parts are out of its reach, so an empty result is never worded as
+ * cell properties, ODF automatic styles, and in part what a Word or ODF named
+ * style says. HTML stylesheets and classes are out of its reach, so an empty
+ * result is never worded as
  * "nothing hidden": it is `strings.HIDDEN_NONE_FOUND`.
  *
  * A RECORD HOLDS TEXT AN ATTACKER WROTE. `text` is the hidden words and
@@ -54,7 +55,12 @@ export type HiddenFormat = 'html' | 'markdown' | 'docx' | 'odt'
  * reported as an empty result.
  */
 export type HiddenScan =
-  | { readonly checked: true; readonly records: readonly HiddenRecord[] }
+  | {
+      readonly checked: true
+      readonly records: readonly HiddenRecord[]
+      /** The styles are there and could not be read: what they hide or draw is not known, so the check is not complete. */
+      readonly stylesUnread?: boolean
+    }
   | { readonly checked: false; readonly reason: string }
 
 /** Whether a hidden-content flag counts records against a file, and which. */
@@ -170,6 +176,8 @@ export type HiddenContentJson =
       /** The records a warning counts under the rule in force. */
       readonly warned: number
       readonly records: readonly HiddenRecord[]
+      /** Present when the document's styles could not be read: the check is not complete. */
+      readonly stylesUnread?: true
       /** Present when the input was cleaned with `--hidden-content`. */
       readonly removed?: number
       /** Present with `removed`: what a second look at the output still finds. */
@@ -222,6 +230,7 @@ export function hiddenContentJson(
     ...tallyOf(scan.records),
     warned: suspiciousCount(scan.records, scope),
     records: scan.records,
+    ...(scan.stylesUnread === true ? { stylesUnread: true as const } : {}),
   }
   if (removal === undefined) return base
   return removal.refused === null
@@ -308,6 +317,7 @@ export function hiddenLines(
     lines.push(`${indent}${strings.hiddenUnchecked(shownField(scan.reason, 300))}`)
     return lines
   }
+  if (scan.stylesUnread === true) lines.push(`${indent}${strings.HIDDEN_STYLES_UNREAD}`)
   const records = scan.records
   const tally = tallyOf(records)
   const recordLines = (record: HiddenRecord, pad: string): string[] => [

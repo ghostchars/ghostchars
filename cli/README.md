@@ -476,8 +476,9 @@ sees. The instruction test cannot stand in for this: it knows only English
 phrases, and it only ever adds a warning.
 
 **When nothing is found, it says exactly this:** "No text hidden by inline
-formatting was found. Stylesheets and document styles are not checked." It
-never says a file hides nothing, because what it judges is limited:
+formatting was found. HTML stylesheets are not checked, and Word and ODT
+styles only in part." It never says a file hides nothing, because what it
+judges is limited:
 
 - judged: inline styles (`style=` with constant `calc()`, `min()`, `max()`
   and `clamp()`, text fill colour, transforms, scale and zoom, clip-path
@@ -488,6 +489,12 @@ never says a file hides nothing, because what it judges is limited:
   run, paragraph and table-cell properties, hidden shapes, field codes and the
   page colour, ODF automatic styles, sections and hidden paragraphs in
   `content.xml`;
+- judged in part: hidden text, tiny text and text the colour of its background
+  that a Word style or an ODF named style sets. It is reported and it fails
+  `inspect --hidden-content`, but `clean --hidden-content` leaves it in place,
+  so take it out in Word or LibreOffice. If the styles cannot be read, the
+  report says that the check is not complete, and `inspect --hidden-content`
+  exits 2 unless it already fails the file;
 - out of reach, never claimed: `<style>` blocks and external stylesheets
   (classes, ids, selectors), scripts, z-index stacking, letter-spacing,
   blend modes and text shadows, background images and gradients, the bodies of
@@ -495,12 +502,12 @@ never says a file hides nothing, because what it judges is limited:
   `<rp>` and `<iframe srcdoc>`, attribute text (`alt`, `title`, `aria-label`,
   `data-*`, `meta` content, form field values such as a hidden input's
   `value`), Markdown image alt text and link titles, Markdown footnote
-  definitions nothing references, Word styles in `styles.xml` (`w:rStyle`),
+  definitions nothing references,
   theme colours other than background and light, text moved off the page by
   `w:position`, frame, drawing-anchor or VML shape offsets, character spacing
   and `w:fitText`, Word attribute text (bookmark names, smart-tag
   properties), `altChunk` imports (refused, not read: the file is not
-  checked), ODF named styles, master-page headers and
+  checked), ODF master-page headers and
   footers, ODF frames positioned off the page, and page colours, PDFs and
   images.
 
@@ -521,6 +528,23 @@ same checks in memory and writes nothing: it says "would remove N pieces" and
 lists what would stay, or "would be refused" with the reason and the refusal's
 exit code. Without the switch, `clean` names the files that still hold
 deceptive hidden text (with `--hidden-interface`, interface text too).
+
+**Text that could not be judged never fails a file.** White or very light Word
+and ODT text is listed as "could not judge" and kept, not counted, when
+something may make it readable and this tool does not work out whether it does:
+
+- a text effect (a shadow, an outline, a fill), whatever its colour;
+- a theme colour behind it, the theme's white included;
+- a drawing behind the text, even one that paints nothing;
+- styles that inherit in a loop, through a very long chain, or from two styles
+  with one id.
+
+1.3.0 counted and removed such text, and some of it was visible. So
+`inspect --hidden-content` and `clean --check --hidden-content` can exit 0 on a
+file they failed before. If you guard a pipeline with them, read the "could not
+judge" lines too: in `--json`, `hiddenContent.unjudged` counts them. When the
+styles cannot be read at all, `inspect --hidden-content` exits 2, and
+`clean --check --hidden-content` can still exit 0.
 
 A Word package is read the way Word reads it: the main part is the one its
 relationships name, wherever it lives, and headers, footers, notes, comments
@@ -790,7 +814,7 @@ is holding before it looks at anything else.
 ```json
 {
  "tool": "ghostchars",
- "version": "1.3.0",
+ "version": "1.3.1",
  "command": "clean",
  "ok": true,
  "exitCode": 0

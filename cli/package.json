@@ -1,6 +1,6 @@
 {
   "name": "ghostchars",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Find and remove invisible Unicode characters and machine-writing punctuation from text and documents. Offline, no telemetry.",
   "mcpName": "io.github.ghostchars/ghostchars",
   "type": "module",
